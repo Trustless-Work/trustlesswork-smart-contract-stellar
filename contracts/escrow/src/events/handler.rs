@@ -97,6 +97,18 @@ pub struct DisputeResolved {
     pub distributions: Vec<DistributionEntry>,
 }
 
+/// One per dispute or withdraw payout sent through CCTP.
+#[contractevent(topics = ["tw_cctp_payout"])]
+#[derive(Clone)]
+pub struct CrossChainPayout {
+    #[topic]
+    pub engagement_id: String,
+    pub recipient: Address,
+    pub amount: i128,
+    pub destination_domain: u32,
+    pub mint_recipient: BytesN<32>,
+}
+
 #[contractevent(topics = ["tw_withdraw"])]
 #[derive(Clone)]
 pub struct FundsWithdrawn {

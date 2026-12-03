@@ -3,10 +3,29 @@ use soroban_sdk::{Address, Map, Vec};
 use crate::{
     error::EscrowError,
     modules::math::{BasicArithmetic, BasicMath},
-    storage::types::Escrow,
+    storage::types::{CrossChainDestination, Escrow},
 };
 
 const MAX_DISTRIBUTIONS: u32 = 50;
+/// Each cross-chain payout adds an approve and a burn to the transaction.
+const MAX_CROSS_CHAIN_PAYOUTS: u32 = 5;
+
+/// A cross-chain payout must name an address the resolver is paying.
+#[inline]
+pub fn validate_cross_chain_payouts(
+    distributions: &Map<Address, i128>,
+    cross_chain: &Map<Address, CrossChainDestination>,
+) -> Result<(), EscrowError> {
+    if cross_chain.len() > MAX_CROSS_CHAIN_PAYOUTS {
+        return Err(EscrowError::TooManyCrossChainPayouts);
+    }
+    for addr in cross_chain.keys().iter() {
+        if !distributions.contains_key(addr) {
+            return Err(EscrowError::CrossChainPayoutNotInDistributions);
+        }
+    }
+    Ok(())
+}
 
 #[inline]
 pub fn validate_withdraw_remaining_funds_conditions(

@@ -3,7 +3,11 @@ use soroban_sdk::{Address, Env, Map, Vec};
 
 use super::StandardFeeResult;
 use crate::error::EscrowError;
+use crate::modules::cctp::release::{
+    release_receiver_amount_via_cctp_forwarding, validate_burn_token, validate_payout,
+};
 use crate::modules::math::{mul_div_wide, BasicArithmetic, BasicMath};
+use crate::storage::types::CrossChainDestination;
 
 pub fn calculate_and_distribute_fees(
     e: &Env,
@@ -13,6 +17,7 @@ pub fn calculate_and_distribute_fees(
     platform_address: &Address,
     fee_result: &StandardFeeResult,
     distributions: &Map<Address, i128>,
+    cross_chain: &Map<Address, CrossChainDestination>,
     total: i128,
 ) -> Result<Vec<(Address, i128)>, EscrowError> {
     if total <= 0 {
@@ -50,6 +55,18 @@ pub fn calculate_and_distribute_fees(
         );
     }
 
+    // Every cross-chain payout is checked against what its entry receives
+    // after fees, before any funds move.
+    if !cross_chain.is_empty() {
+        validate_burn_token(e, &token_client.address)
+            .map_err(|_| EscrowError::CrossChainUnsupportedBurnToken)?;
+        for (addr, net_amount) in net_distributions.iter() {
+            if let Some(destination) = cross_chain.get(addr) {
+                validate_payout(&destination, net_amount)?;
+            }
+        }
+    }
+
     if global_trustless_fee > 0 {
         token_client.transfer(
             contract_address,
@@ -62,7 +79,20 @@ pub fn calculate_and_distribute_fees(
     }
 
     for (addr, net_amount) in net_distributions.iter() {
-        token_client.transfer(contract_address, &addr, &net_amount);
+        match cross_chain.get(addr.clone()) {
+            Some(destination) => release_receiver_amount_via_cctp_forwarding(
+                e,
+                token_client,
+                contract_address,
+                &token_client.address,
+                net_amount,
+                destination.destination_domain,
+                &destination.mint_recipient,
+                destination.max_fee,
+                &addr,
+            ),
+            None => token_client.transfer(contract_address, &addr, &net_amount),
+        }
     }
 
     Ok(net_distributions)
@@ -99,6 +129,7 @@ mod tests {
             &platform,
             &fee_result,
             &distributions,
+            &Map::new(&e),
             0,
         );
         assert_eq!(result.err(), Some(EscrowError::TotalAmountCannotBeZero));
