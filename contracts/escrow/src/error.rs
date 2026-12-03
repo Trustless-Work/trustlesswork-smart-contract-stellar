@@ -54,6 +54,13 @@ pub enum EscrowError {
     StringTooLong = 49,
     SignerMustBeApproverAndReleaseSigner = 50,
     Reentrancy = 51,
+    // Cross-chain payouts chosen by the dispute resolver at signing time.
+    CrossChainPayoutNotInDistributions = 52,
+    TooManyCrossChainPayouts = 53,
+    CrossChainInvalidDestinationDomain = 54,
+    CrossChainInvalidRecipient = 55,
+    CrossChainMaxFeeExceedsCap = 56,
+    CrossChainUnsupportedBurnToken = 57,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
