@@ -10,10 +10,11 @@ use crate::modules::{
     fee::{FeeCalculator, FeeCalculatorTrait},
     math::{BasicArithmetic, BasicMath},
 };
-use crate::storage::types::{DataKey, Escrow};
+use crate::storage::types::{CrossChainDestination, DataKey, Escrow};
 
 use super::validators::dispute::{
-    validate_dispute_flag_change_conditions, validate_dispute_resolution_conditions,
+    validate_cross_chain_payouts, validate_dispute_flag_change_conditions,
+    validate_dispute_resolution_conditions,
 };
 
 pub struct DisputeManager;
@@ -24,6 +25,7 @@ impl DisputeManager {
         dispute_resolver: Address,
         trustless_work_address: Address,
         distributions: Map<Address, i128>,
+        cross_chain: Map<Address, CrossChainDestination>,
     ) -> Result<(Escrow, StandardFeeResult, Vec<(Address, i128)>), EscrowError> {
         if e.storage().persistent().has(&DataKey::Reentrancy) {
             return Err(EscrowError::Reentrancy);
@@ -53,6 +55,7 @@ impl DisputeManager {
             total,
             &distributions,
         )?;
+        validate_cross_chain_payouts(&distributions, &cross_chain)?;
 
         dispute_resolver.require_auth();
 
@@ -66,6 +69,7 @@ impl DisputeManager {
             &escrow.roles.platform,
             &fee_result,
             &distributions,
+            &cross_chain,
             total,
         )?;
 
@@ -84,6 +88,7 @@ impl DisputeManager {
         dispute_resolver: Address,
         trustless_work_address: Address,
         distributions: Map<Address, i128>,
+        cross_chain: Map<Address, CrossChainDestination>,
     ) -> Result<(Escrow, StandardFeeResult, Vec<(Address, i128)>), EscrowError> {
         if e.storage().persistent().has(&DataKey::Reentrancy) {
             return Err(EscrowError::Reentrancy);
@@ -111,6 +116,7 @@ impl DisputeManager {
             total,
             &distributions,
         )?;
+        validate_cross_chain_payouts(&distributions, &cross_chain)?;
 
         dispute_resolver.require_auth();
 
@@ -132,6 +138,7 @@ impl DisputeManager {
             &escrow.roles.platform,
             &fee_result,
             &distributions,
+            &cross_chain,
             total,
         )?;
 
