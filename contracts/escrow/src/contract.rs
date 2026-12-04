@@ -5,9 +5,8 @@ use soroban_sdk::{
 use crate::core::{DisputeManager, EscrowManager, MilestoneManager};
 use crate::error::{CctpError, EscrowError, MilestoneError};
 use crate::events::handler::{
-    hash_string, CrossChainPayoutSent, DisputeResolved, EscrowDisputed, EscrowUpdated, FundEsc,
-    FundsWithdrawn, InitEsc, MilestoneStatusChanged, MilestonesApproved, MilestonesManaged,
-    ReleaseEsc, TtlExtended,
+    hash_string, DisputeResolved, EscrowDisputed, EscrowUpdated, FundEsc, FundsWithdrawn, InitEsc,
+    MilestoneStatusChanged, MilestonesApproved, MilestonesManaged, ReleaseEsc, TtlExtended,
 };
 use crate::modules::fee::trustless_work_address;
 use crate::storage::types::{
@@ -401,31 +400,36 @@ impl EscrowContract {
         distributions: Map<Address, i128>,
     ) -> Result<(), EscrowError> {
         let cross_chain = Vec::new(&e);
-        resolve_dispute_and_publish(
-            &e,
-            dispute_resolver,
-            trustless_work_address(&e),
-            distributions,
-            cross_chain,
-        )
+        Self::resolve_dispute_cross_chain(e, dispute_resolver, distributions, cross_chain)
     }
 
-    /// `resolve_dispute`, also paying `cross_chain` as native USDC on other
-    /// chains through CCTP. `distributions` (Stellar) may be empty; both
-    /// together must match the escrow balance. Nothing is stored.
     pub fn resolve_dispute_cross_chain(
         e: Env,
         dispute_resolver: Address,
         distributions: Map<Address, i128>,
         cross_chain: Vec<CrossChainPayout>,
     ) -> Result<(), EscrowError> {
-        resolve_dispute_and_publish(
+        let trustless_work_address = trustless_work_address(&e);
+        let (escrow, fee_result, net_dists) = DisputeManager::resolve_dispute(
             &e,
-            dispute_resolver,
-            trustless_work_address(&e),
+            dispute_resolver.clone(),
+            trustless_work_address,
             distributions,
             cross_chain,
-        )
+        )?;
+        let mut dist_entries: Vec<DistributionEntry> = Vec::new(&e);
+        for (address, amount) in net_dists.iter() {
+            dist_entries.push_back(DistributionEntry { address, amount });
+        }
+        DisputeResolved {
+            engagement_id: escrow.engagement_id,
+            dispute_resolver,
+            platform_fee: fee_result.platform_fee,
+            trustless_work_fee: fee_result.trustless_work_fee,
+            distributions: dist_entries,
+        }
+        .publish(&e);
+        Ok(())
     }
 
     pub fn dispute_escrow(e: Env, signer: Address, reason: String) -> Result<(), EscrowError> {
@@ -445,106 +449,35 @@ impl EscrowContract {
         distributions: Map<Address, i128>,
     ) -> Result<(), EscrowError> {
         let cross_chain = Vec::new(&e);
-        withdraw_and_publish(
-            &e,
-            dispute_resolver,
-            trustless_work_address(&e),
-            distributions,
-            cross_chain,
-        )
+        Self::withdraw_remaining_cross_chain(e, dispute_resolver, distributions, cross_chain)
     }
 
-    /// `withdraw_remaining_funds`, also paying `cross_chain` as native USDC on
-    /// other chains through CCTP. `distributions` (Stellar) may be empty; both
-    /// together must match the escrow balance. Nothing is stored.
     pub fn withdraw_remaining_cross_chain(
         e: Env,
         dispute_resolver: Address,
         distributions: Map<Address, i128>,
         cross_chain: Vec<CrossChainPayout>,
     ) -> Result<(), EscrowError> {
-        withdraw_and_publish(
+        let trustless_work_address = trustless_work_address(&e);
+        let (escrow, fee_result, net_dists) = DisputeManager::withdraw_remaining_funds(
             &e,
-            dispute_resolver,
-            trustless_work_address(&e),
+            dispute_resolver.clone(),
+            trustless_work_address,
             distributions,
             cross_chain,
-        )
-    }
-}
-
-fn resolve_dispute_and_publish(
-    e: &Env,
-    dispute_resolver: Address,
-    trustless_work_address: Address,
-    distributions: Map<Address, i128>,
-    cross_chain: Vec<CrossChainPayout>,
-) -> Result<(), EscrowError> {
-    let (escrow, fee_result, payouts) = DisputeManager::resolve_dispute(
-        e,
-        dispute_resolver.clone(),
-        trustless_work_address,
-        distributions,
-        cross_chain,
-    )?;
-    publish_cross_chain_payouts(e, &escrow.engagement_id, &payouts.cross_chain);
-    DisputeResolved {
-        engagement_id: escrow.engagement_id,
-        dispute_resolver,
-        platform_fee: fee_result.platform_fee,
-        trustless_work_fee: fee_result.trustless_work_fee,
-        distributions: distribution_entries(e, &payouts.stellar),
-    }
-    .publish(e);
-    Ok(())
-}
-
-fn withdraw_and_publish(
-    e: &Env,
-    dispute_resolver: Address,
-    trustless_work_address: Address,
-    distributions: Map<Address, i128>,
-    cross_chain: Vec<CrossChainPayout>,
-) -> Result<(), EscrowError> {
-    let (escrow, fee_result, payouts) = DisputeManager::withdraw_remaining_funds(
-        e,
-        dispute_resolver.clone(),
-        trustless_work_address,
-        distributions,
-        cross_chain,
-    )?;
-    publish_cross_chain_payouts(e, &escrow.engagement_id, &payouts.cross_chain);
-    FundsWithdrawn {
-        engagement_id: escrow.engagement_id,
-        dispute_resolver,
-        platform_fee: fee_result.platform_fee,
-        trustless_work_fee: fee_result.trustless_work_fee,
-        distributions: distribution_entries(e, &payouts.stellar),
-    }
-    .publish(e);
-    Ok(())
-}
-
-fn distribution_entries(e: &Env, net_dists: &Vec<(Address, i128)>) -> Vec<DistributionEntry> {
-    let mut entries: Vec<DistributionEntry> = Vec::new(e);
-    for (address, amount) in net_dists.iter() {
-        entries.push_back(DistributionEntry { address, amount });
-    }
-    entries
-}
-
-fn publish_cross_chain_payouts(
-    e: &Env,
-    engagement_id: &String,
-    payouts: &Vec<(CrossChainPayout, i128)>,
-) {
-    for (payout, amount) in payouts.iter() {
-        CrossChainPayoutSent {
-            engagement_id: engagement_id.clone(),
-            amount,
-            destination_domain: payout.destination_domain,
-            mint_recipient: payout.mint_recipient,
+        )?;
+        let mut dist_entries: Vec<DistributionEntry> = Vec::new(&e);
+        for (address, amount) in net_dists.iter() {
+            dist_entries.push_back(DistributionEntry { address, amount });
         }
-        .publish(e);
+        FundsWithdrawn {
+            engagement_id: escrow.engagement_id,
+            dispute_resolver,
+            platform_fee: fee_result.platform_fee,
+            trustless_work_fee: fee_result.trustless_work_fee,
+            distributions: dist_entries,
+        }
+        .publish(&e);
+        Ok(())
     }
 }

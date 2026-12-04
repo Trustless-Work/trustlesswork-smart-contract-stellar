@@ -1,23 +1,8 @@
-use soroban_sdk::{Address, Map, Vec};
+use soroban_sdk::{Address, Map};
 
-use crate::{
-    error::EscrowError,
-    storage::types::{CrossChainPayout, Escrow},
-};
+use crate::{error::EscrowError, storage::types::Escrow};
 
 const MAX_DISTRIBUTIONS: u32 = 50;
-/// Each cross-chain payout adds an approve and a burn to the transaction.
-const MAX_CROSS_CHAIN_PAYOUTS: u32 = 5;
-
-#[inline]
-pub fn validate_cross_chain_payouts(
-    cross_chain: &Vec<CrossChainPayout>,
-) -> Result<(), EscrowError> {
-    if cross_chain.len() > MAX_CROSS_CHAIN_PAYOUTS {
-        return Err(EscrowError::TooManyCrossChainPayouts);
-    }
-    Ok(())
-}
 
 #[inline]
 pub fn validate_withdraw_remaining_funds_conditions(

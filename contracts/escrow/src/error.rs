@@ -51,7 +51,6 @@ pub enum EscrowError {
     StringTooLong = 46,
     Reentrancy = 47,
     SignerMustBeApproverAndReleaseSigner = 48,
-    // Cross-chain payouts chosen by the dispute resolver at signing time.
     TooManyCrossChainPayouts = 49,
     CrossChainInvalidDestinationDomain = 50,
     CrossChainInvalidRecipient = 51,
@@ -97,6 +96,17 @@ pub enum MilestoneError {
     BatchTooLarge = 15,
     EscrowAlreadyReleased = 16,
     EscrowAlreadyResolved = 17,
+}
+
+impl From<CctpError> for EscrowError {
+    fn from(err: CctpError) -> EscrowError {
+        match err {
+            CctpError::InvalidDestinationDomain => EscrowError::CrossChainInvalidDestinationDomain,
+            CctpError::InvalidRecipient => EscrowError::CrossChainInvalidRecipient,
+            CctpError::UnsupportedBurnToken => EscrowError::CrossChainUnsupportedBurnToken,
+            _ => EscrowError::CrossChainMaxFeeExceedsCap,
+        }
+    }
 }
 
 impl From<MilestoneError> for EscrowError {

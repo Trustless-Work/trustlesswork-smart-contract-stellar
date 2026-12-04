@@ -1,14 +1,13 @@
 use soroban_sdk::token::Client as TokenClient;
 use soroban_sdk::{Address, BytesN, Env};
 
-use crate::error::{CctpError, EscrowError};
+use crate::error::CctpError;
 use crate::modules::cctp::client::TokenMessengerMinterClient;
 use crate::modules::cctp::constants::{
     cctp_forward_hook_data, cctp_token_messenger_address, is_valid_cctp_destination_domain,
     CCTP_MIN_FINALITY_THRESHOLD_STANDARD,
 };
 use crate::modules::cctp::decimal::{cctp_remainder, truncate_to_6_decimals};
-use crate::storage::types::CrossChainPayout;
 
 const APPROVE_LEDGER_TTL: u32 = 100_000;
 
@@ -38,22 +37,6 @@ pub fn validate_destination(
         return Err(CctpError::MaxFeeExceedsCap);
     }
     Ok(())
-}
-
-/// Same checks as `validate_destination`, for a payout the dispute resolver
-/// passes at signing time. `net_amount` is what it carries after fees.
-pub fn validate_payout(payout: &CrossChainPayout, net_amount: i128) -> Result<(), EscrowError> {
-    validate_destination(
-        payout.destination_domain,
-        &payout.mint_recipient,
-        payout.max_fee,
-        net_amount,
-    )
-    .map_err(|err| match err {
-        CctpError::InvalidDestinationDomain => EscrowError::CrossChainInvalidDestinationDomain,
-        CctpError::InvalidRecipient => EscrowError::CrossChainInvalidRecipient,
-        _ => EscrowError::CrossChainMaxFeeExceedsCap,
-    })
 }
 
 /// Only tokens Circle has a burn limit for can be bridged. Asked to the
