@@ -8,7 +8,7 @@ use crate::modules::cctp::constants::{
     CCTP_MIN_FINALITY_THRESHOLD_STANDARD,
 };
 use crate::modules::cctp::decimal::{cctp_remainder, truncate_to_6_decimals};
-use crate::storage::types::CrossChainDestination;
+use crate::storage::types::CrossChainPayout;
 
 const APPROVE_LEDGER_TTL: u32 = 100_000;
 
@@ -41,16 +41,13 @@ pub fn validate_destination(
 }
 
 /// Same checks as `validate_destination`, for a payout the dispute resolver
-/// passes at signing time. `amount` is what that entry receives after fees.
-pub fn validate_payout(
-    destination: &CrossChainDestination,
-    amount: i128,
-) -> Result<(), EscrowError> {
+/// passes at signing time. `net_amount` is what it carries after fees.
+pub fn validate_payout(payout: &CrossChainPayout, net_amount: i128) -> Result<(), EscrowError> {
     validate_destination(
-        destination.destination_domain,
-        &destination.mint_recipient,
-        destination.max_fee,
-        amount,
+        payout.destination_domain,
+        &payout.mint_recipient,
+        payout.max_fee,
+        net_amount,
     )
     .map_err(|err| match err {
         CctpError::InvalidDestinationDomain => EscrowError::CrossChainInvalidDestinationDomain,

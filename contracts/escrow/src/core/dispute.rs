@@ -4,12 +4,12 @@ use soroban_sdk::{Address, Env, Map, String, Vec};
 use crate::core::escrow::EscrowManager;
 use crate::core::validators::dispute::validate_withdraw_remaining_funds_conditions;
 use crate::error::EscrowError;
-use crate::modules::fee::distribution::calculate_and_distribute_fees;
+use crate::modules::fee::distribution::{calculate_and_distribute_fees, Payouts};
 use crate::modules::{
     fee::{FeeCalculator, FeeCalculatorTrait, StandardFeeResult},
     math::{BasicArithmetic, BasicMath},
 };
-use crate::storage::types::{CrossChainDestination, DataKey, Escrow};
+use crate::storage::types::{CrossChainPayout, DataKey, Escrow};
 
 use super::validators::dispute::{
     validate_batch_milestone_dispute_conditions, validate_cross_chain_payouts,
@@ -18,14 +18,36 @@ use super::validators::dispute::{
 
 pub struct DisputeManager;
 
+/// Stellar distributions plus cross-chain payouts: together they must match
+/// the escrow balance (withdraw) or the disputed milestones (resolve).
+fn payout_total(
+    distributions: &Map<Address, i128>,
+    cross_chain: &Vec<CrossChainPayout>,
+) -> Result<i128, EscrowError> {
+    let mut total: i128 = 0;
+    for (_addr, amount) in distributions.iter() {
+        if amount <= 0 {
+            return Err(EscrowError::AmountsToBeTransferredShouldBePositive);
+        }
+        total = BasicMath::safe_add(total, amount)?;
+    }
+    for payout in cross_chain.iter() {
+        if payout.amount <= 0 {
+            return Err(EscrowError::AmountsToBeTransferredShouldBePositive);
+        }
+        total = BasicMath::safe_add(total, payout.amount)?;
+    }
+    Ok(total)
+}
+
 impl DisputeManager {
     pub fn withdraw_remaining_funds(
         e: &Env,
         dispute_resolver: Address,
         trustless_work_address: Address,
         distributions: Map<Address, i128>,
-        cross_chain: Map<Address, CrossChainDestination>,
-    ) -> Result<(Escrow, StandardFeeResult, Vec<(Address, i128)>), EscrowError> {
+        cross_chain: Vec<CrossChainPayout>,
+    ) -> Result<(Escrow, StandardFeeResult, Payouts), EscrowError> {
         if e.storage().persistent().has(&DataKey::Reentrancy) {
             return Err(EscrowError::Reentrancy);
         }
@@ -41,13 +63,7 @@ impl DisputeManager {
 
         let token_client = TokenClient::new(&e, &escrow.trustline.address);
         let current_balance = token_client.balance(&contract_address);
-        let mut total: i128 = 0;
-        for (_addr, amount) in distributions.iter() {
-            if amount <= 0 {
-                return Err(EscrowError::AmountsToBeTransferredShouldBePositive);
-            }
-            total = BasicMath::safe_add(total, amount)?;
-        }
+        let total = payout_total(&distributions, &cross_chain)?;
 
         validate_withdraw_remaining_funds_conditions(
             &escrow,
@@ -57,13 +73,13 @@ impl DisputeManager {
             total,
             &distributions,
         )?;
-        validate_cross_chain_payouts(&distributions, &cross_chain)?;
+        validate_cross_chain_payouts(&cross_chain)?;
 
         dispute_resolver.require_auth();
 
         let fee_result = FeeCalculator::calculate_standard_fees(total, escrow.platform_fee)?;
 
-        let net_dists = calculate_and_distribute_fees(
+        let payouts = calculate_and_distribute_fees(
             e,
             &token_client,
             &contract_address,
@@ -82,7 +98,7 @@ impl DisputeManager {
 
         e.storage().persistent().remove(&DataKey::Reentrancy);
 
-        Ok((escrow, fee_result, net_dists))
+        Ok((escrow, fee_result, payouts))
     }
 
     pub fn resolve_dispute(
@@ -91,8 +107,8 @@ impl DisputeManager {
         trustless_work_address: Address,
         milestone_indices: Vec<u32>,
         distributions: Map<Address, i128>,
-        cross_chain: Map<Address, CrossChainDestination>,
-    ) -> Result<(Escrow, StandardFeeResult, Vec<(Address, i128)>), EscrowError> {
+        cross_chain: Vec<CrossChainPayout>,
+    ) -> Result<(Escrow, StandardFeeResult, Payouts), EscrowError> {
         if e.storage().persistent().has(&DataKey::Reentrancy) {
             return Err(EscrowError::Reentrancy);
         }
@@ -104,13 +120,7 @@ impl DisputeManager {
         let token_client = TokenClient::new(&e, &escrow.trustline.address);
         let current_balance = token_client.balance(&contract_address);
 
-        let mut total: i128 = 0;
-        for (_addr, amount) in distributions.iter() {
-            if amount <= 0 {
-                return Err(EscrowError::AmountsToBeTransferredShouldBePositive);
-            }
-            total = BasicMath::safe_add(total, amount)?;
-        }
+        let total = payout_total(&distributions, &cross_chain)?;
 
         validate_dispute_resolution_conditions(
             &escrow,
@@ -120,7 +130,7 @@ impl DisputeManager {
             &distributions,
             &milestone_indices,
         )?;
-        validate_cross_chain_payouts(&distributions, &cross_chain)?;
+        validate_cross_chain_payouts(&cross_chain)?;
 
         dispute_resolver.require_auth();
 
@@ -138,7 +148,7 @@ impl DisputeManager {
 
         let fee_result = FeeCalculator::calculate_standard_fees(total, escrow.platform_fee)?;
 
-        let net_dists = calculate_and_distribute_fees(
+        let payouts = calculate_and_distribute_fees(
             e,
             &token_client,
             &contract_address,
@@ -152,7 +162,7 @@ impl DisputeManager {
 
         e.storage().persistent().remove(&DataKey::Reentrancy);
 
-        Ok((escrow, fee_result, net_dists))
+        Ok((escrow, fee_result, payouts))
     }
 
     pub fn dispute_milestones(

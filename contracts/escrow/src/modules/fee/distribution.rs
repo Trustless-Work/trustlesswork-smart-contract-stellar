@@ -7,7 +7,13 @@ use crate::modules::cctp::release::{
     release_receiver_amount_via_cctp_forwarding, validate_burn_token, validate_payout,
 };
 use crate::modules::math::{mul_div_wide, BasicArithmetic, BasicMath};
-use crate::storage::types::CrossChainDestination;
+use crate::storage::types::CrossChainPayout;
+
+/// What each entry received after fees: Stellar transfers and CCTP burns.
+pub struct Payouts {
+    pub stellar: Vec<(Address, i128)>,
+    pub cross_chain: Vec<(CrossChainPayout, i128)>,
+}
 
 pub fn calculate_and_distribute_fees(
     e: &Env,
@@ -17,9 +23,9 @@ pub fn calculate_and_distribute_fees(
     platform_address: &Address,
     fee_result: &StandardFeeResult,
     distributions: &Map<Address, i128>,
-    cross_chain: &Map<Address, CrossChainDestination>,
+    cross_chain: &Vec<CrossChainPayout>,
     total: i128,
-) -> Result<Vec<(Address, i128)>, EscrowError> {
+) -> Result<Payouts, EscrowError> {
     if total <= 0 {
         return Err(EscrowError::TotalAmountCannotBeZero);
     }
@@ -31,39 +37,55 @@ pub fn calculate_and_distribute_fees(
     let total_fees = BasicMath::safe_add(global_trustless_fee, global_platform_fee)?;
     let distributable = BasicMath::safe_sub(total, total_fees)?;
 
-    let mut net_distributions: Vec<(Address, i128)> = Vec::new(e);
+    let mut stellar: Vec<(Address, i128)> = Vec::new(e);
     let mut total_distributed: i128 = 0;
 
     for (addr, amount) in distributions.iter() {
         if amount > 0 {
             let net = mul_div_wide(e, amount, distributable, total)?;
             if net > 0 {
-                net_distributions.push_back((addr.clone(), net));
+                stellar.push_back((addr.clone(), net));
                 total_distributed = BasicMath::safe_add(total_distributed, net)?;
             }
         }
     }
-
-    // Assign any rounding remainder to the last recipient so sum(all transfers) == total.
-    let remainder = BasicMath::safe_sub(distributable, total_distributed)?;
-    if remainder > 0 && !net_distributions.is_empty() {
-        let last_idx = net_distributions.len() - 1;
-        let (last_addr, last_amount) = net_distributions.get(last_idx).unwrap();
-        net_distributions.set(
-            last_idx,
-            (last_addr, BasicMath::safe_add(last_amount, remainder)?),
-        );
+    let mut bridged: Vec<(CrossChainPayout, i128)> = Vec::new(e);
+    for payout in cross_chain.iter() {
+        let net = mul_div_wide(e, payout.amount, distributable, total)?;
+        if net > 0 {
+            bridged.push_back((payout, net));
+            total_distributed = BasicMath::safe_add(total_distributed, net)?;
+        }
     }
 
-    // Every cross-chain payout is checked against what its entry receives
-    // after fees, before any funds move.
-    if !cross_chain.is_empty() {
+    // Assign any rounding remainder to the last Stellar recipient (the last
+    // cross-chain payout when there is none) so sum(all transfers) == total.
+    let remainder = BasicMath::safe_sub(distributable, total_distributed)?;
+    if remainder > 0 {
+        if !stellar.is_empty() {
+            let last_idx = stellar.len() - 1;
+            let (last_addr, last_amount) = stellar.get(last_idx).unwrap();
+            stellar.set(
+                last_idx,
+                (last_addr, BasicMath::safe_add(last_amount, remainder)?),
+            );
+        } else if !bridged.is_empty() {
+            let last_idx = bridged.len() - 1;
+            let (last_payout, last_amount) = bridged.get(last_idx).unwrap();
+            bridged.set(
+                last_idx,
+                (last_payout, BasicMath::safe_add(last_amount, remainder)?),
+            );
+        }
+    }
+
+    // Every cross-chain payout is checked against what it carries after fees,
+    // before any funds move.
+    if !bridged.is_empty() {
         validate_burn_token(e, &token_client.address)
             .map_err(|_| EscrowError::CrossChainUnsupportedBurnToken)?;
-        for (addr, net_amount) in net_distributions.iter() {
-            if let Some(destination) = cross_chain.get(addr) {
-                validate_payout(&destination, net_amount)?;
-            }
+        for (payout, net_amount) in bridged.iter() {
+            validate_payout(&payout, net_amount)?;
         }
     }
 
@@ -78,24 +100,30 @@ pub fn calculate_and_distribute_fees(
         token_client.transfer(contract_address, platform_address, &global_platform_fee);
     }
 
-    for (addr, net_amount) in net_distributions.iter() {
-        match cross_chain.get(addr.clone()) {
-            Some(destination) => release_receiver_amount_via_cctp_forwarding(
-                e,
-                token_client,
-                contract_address,
-                &token_client.address,
-                net_amount,
-                destination.destination_domain,
-                &destination.mint_recipient,
-                destination.max_fee,
-                &addr,
-            ),
-            None => token_client.transfer(contract_address, &addr, &net_amount),
-        }
+    for (addr, net_amount) in stellar.iter() {
+        token_client.transfer(contract_address, &addr, &net_amount);
     }
 
-    Ok(net_distributions)
+    // CCTP carries 6 decimals: the 7th goes to the platform, since a
+    // cross-chain payout has no Stellar address of its own.
+    for (payout, net_amount) in bridged.iter() {
+        release_receiver_amount_via_cctp_forwarding(
+            e,
+            token_client,
+            contract_address,
+            &token_client.address,
+            net_amount,
+            payout.destination_domain,
+            &payout.mint_recipient,
+            payout.max_fee,
+            platform_address,
+        );
+    }
+
+    Ok(Payouts {
+        stellar,
+        cross_chain: bridged,
+    })
 }
 
 #[cfg(test)]
@@ -129,7 +157,7 @@ mod tests {
             &platform,
             &fee_result,
             &distributions,
-            &Map::new(&e),
+            &Vec::new(&e),
             0,
         );
         assert_eq!(result.err(), Some(EscrowError::TotalAmountCannotBeZero));
