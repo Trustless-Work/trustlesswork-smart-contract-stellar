@@ -1,13 +1,13 @@
 extern crate std;
 
 use crate::error::{CctpError, EscrowError};
-use crate::events::handler::CrossChainPayout;
+use crate::events::handler::CrossChainPayoutSent;
 use crate::modules::cctp::constants::{cctp_forward_hook_data, CCTP_TOKEN_MESSENGER_STRKEY};
 use crate::modules::cctp::release::{
     release_receiver_amount_via_cctp_forwarding_with_messenger,
 };
 use crate::storage::types::{
-    CrossChainDestination, Dispute, Escrow, Milestone, MilestoneApprovals, Roles, Trustline,
+    CrossChainPayout, Dispute, Escrow, Milestone, MilestoneApprovals, Roles, Trustline,
 };
 use soroban_sdk::testutils::Events;
 use soroban_sdk::{
@@ -539,8 +539,9 @@ fn update_clears_destination_when_trustline_changes() {
 const AMOUNT: i128 = 100_000_000;
 const PLATFORM_FEE: u32 = 500;
 
-fn destination(e: &Env, domain: u32, byte: u8, max_fee: i128) -> CrossChainDestination {
-    CrossChainDestination {
+fn payout(e: &Env, amount: i128, domain: u32, byte: u8, max_fee: i128) -> CrossChainPayout {
+    CrossChainPayout {
+        amount,
         destination_domain: domain,
         mint_recipient: evm_recipient(e, byte),
         max_fee,
@@ -551,6 +552,10 @@ fn destination(e: &Env, domain: u32, byte: u8, max_fee: i128) -> CrossChainDesti
 fn net_of_fees(amount: i128, total: i128) -> i128 {
     let fees = total * 30 / 10_000 + total * PLATFORM_FEE as i128 / 10_000;
     amount * (total - fees) / total
+}
+
+fn platform_fee(total: i128) -> i128 {
+    total * PLATFORM_FEE as i128 / 10_000
 }
 
 fn has_event<E: Event>(env: &Env, expected: &E) -> bool {
@@ -595,17 +600,15 @@ fn disputed_escrow<'a>(
 }
 
 #[test]
-fn resolve_dispute_cross_chain_burns_only_the_chosen_entries() {
+fn resolve_dispute_cross_chain_pays_without_a_stellar_address() {
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
     let tw_address = Address::generate(&env);
 
     let mut distributions = Map::new(&env);
-    distributions.set(f.receiver.clone(), 60_000_000i128);
     distributions.set(f.approver.clone(), 40_000_000i128);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 6, 0xAB, 200_000));
+    let cross_chain = vec![&env, payout(&env, 60_000_000, 6, 0xAB, 200_000)];
 
     client.resolve_dispute_cross_chain(
         &f.dispute_resolver,
@@ -614,36 +617,80 @@ fn resolve_dispute_cross_chain_burns_only_the_chosen_entries() {
         &cross_chain,
     );
 
-    let receiver_net = net_of_fees(60_000_000, AMOUNT);
-    let approver_net = net_of_fees(40_000_000, AMOUNT);
+    let bridged = net_of_fees(60_000_000, AMOUNT);
     // Events are only kept for the last invocation: check before any read.
     assert!(has_event(
         &env,
-        &CrossChainPayout {
+        &CrossChainPayoutSent {
             engagement_id: f.escrow.engagement_id.clone(),
-            recipient: f.receiver.clone(),
-            amount: receiver_net,
+            amount: bridged,
             destination_domain: 6,
             mint_recipient: evm_recipient(&env, 0xAB),
         }
     ));
 
-    assert_eq!(usdc.balance(&messenger), receiver_net);
+    assert_eq!(usdc.balance(&messenger), bridged);
     assert_eq!(usdc.balance(&f.receiver), 0);
-    assert_eq!(usdc.balance(&f.approver), approver_net);
+    assert_eq!(usdc.balance(&f.approver), net_of_fees(40_000_000, AMOUNT));
     assert_eq!(usdc.balance(&tw_address), AMOUNT * 30 / 10_000);
-    assert_eq!(
-        usdc.balance(&f.platform),
-        AMOUNT * PLATFORM_FEE as i128 / 10_000
-    );
+    assert_eq!(usdc.balance(&f.platform), platform_fee(AMOUNT));
     assert_eq!(usdc.balance(&client.address), 0);
     assert!(client.get_escrow().dispute.resolved);
 }
 
 #[test]
+fn resolve_dispute_cross_chain_can_pay_everything_on_other_chains() {
+    // No Stellar entry at all: two payouts to two different chains.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (f, client, usdc, messenger) = disputed_escrow(&env, true);
+    let tw_address = Address::generate(&env);
+
+    let cross_chain = vec![
+        &env,
+        payout(&env, 70_000_000, 6, 0xAB, 200_000),
+        payout(&env, 30_000_000, 3, 0xCD, 200_000),
+    ];
+
+    client.resolve_dispute_cross_chain(
+        &f.dispute_resolver,
+        &tw_address,
+        &Map::new(&env),
+        &cross_chain,
+    );
+
+    let to_base = net_of_fees(70_000_000, AMOUNT);
+    // The truncation remainder lands on the last payout.
+    let to_arbitrum = AMOUNT - AMOUNT * 30 / 10_000 - platform_fee(AMOUNT) - to_base;
+    assert!(has_event(
+        &env,
+        &CrossChainPayoutSent {
+            engagement_id: f.escrow.engagement_id.clone(),
+            amount: to_base,
+            destination_domain: 6,
+            mint_recipient: evm_recipient(&env, 0xAB),
+        }
+    ));
+    assert!(has_event(
+        &env,
+        &CrossChainPayoutSent {
+            engagement_id: f.escrow.engagement_id.clone(),
+            amount: to_arbitrum,
+            destination_domain: 3,
+            mint_recipient: evm_recipient(&env, 0xCD),
+        }
+    ));
+
+    let dust = to_base % 10 + to_arbitrum % 10;
+    assert_eq!(usdc.balance(&messenger), to_base + to_arbitrum - dust);
+    assert_eq!(usdc.balance(&f.platform), platform_fee(AMOUNT) + dust);
+    assert_eq!(usdc.balance(&client.address), 0);
+}
+
+#[test]
 fn resolve_dispute_cross_chain_ignores_the_registered_destination_for_others() {
     // The receiver's registered destination plays no part in a dispute: only
-    // the entries the resolver passes cross chains.
+    // the payouts the resolver passes cross chains.
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
@@ -659,7 +706,7 @@ fn resolve_dispute_cross_chain_ignores_the_registered_destination_for_others() {
 }
 
 #[test]
-fn withdraw_remaining_cross_chain_burns_only_the_chosen_entries() {
+fn withdraw_remaining_cross_chain_pays_without_a_stellar_address() {
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
@@ -668,77 +715,87 @@ fn withdraw_remaining_cross_chain_burns_only_the_chosen_entries() {
     let mut distributions = Map::new(&env);
     distributions.set(f.approver.clone(), AMOUNT);
     client.resolve_dispute(&f.dispute_resolver, &tw_address, &distributions);
+    let platform_before = usdc.balance(&f.platform);
 
     // Funds that arrive after the resolution are withdrawn by the resolver.
     let late = 10_000_000i128;
     token::StellarAssetClient::new(&env, &usdc.address).mint(&client.address, &late);
 
-    let mut leftovers = Map::new(&env);
-    leftovers.set(f.receiver.clone(), late);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 3, 0x11, 50_000));
-
     client.withdraw_remaining_cross_chain(
         &f.dispute_resolver,
         &tw_address,
-        &leftovers,
-        &cross_chain,
+        &Map::new(&env),
+        &vec![&env, payout(&env, late, 3, 0x11, 50_000)],
     );
 
     assert_eq!(usdc.balance(&messenger), net_of_fees(late, late));
-    assert_eq!(usdc.balance(&f.receiver), 0);
+    assert_eq!(
+        usdc.balance(&f.platform) - platform_before,
+        platform_fee(late)
+    );
     assert_eq!(usdc.balance(&client.address), 0);
 }
 
 #[test]
-fn cross_chain_payout_sends_the_seventh_decimal_to_its_stellar_address() {
+fn cross_chain_payout_sends_the_seventh_decimal_to_the_platform() {
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
     let tw_address = Address::generate(&env);
 
     // 12_345_679 stroops nets to an amount with a non-zero 7th decimal.
-    let receiver_share = 12_345_679i128;
+    let share = 12_345_679i128;
     let mut distributions = Map::new(&env);
-    distributions.set(f.receiver.clone(), receiver_share);
-    distributions.set(f.approver.clone(), AMOUNT - receiver_share);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 6, 0xAB, 10_000));
+    distributions.set(f.approver.clone(), AMOUNT - share);
 
     client.resolve_dispute_cross_chain(
         &f.dispute_resolver,
         &tw_address,
         &distributions,
-        &cross_chain,
+        &vec![&env, payout(&env, share, 6, 0xAB, 10_000)],
     );
 
-    let paid = usdc.balance(&messenger) + usdc.balance(&f.receiver);
-    assert!(usdc.balance(&f.receiver) > 0 && usdc.balance(&f.receiver) < 10);
-    assert_eq!(usdc.balance(&messenger) % 10, 0);
+    let bridged = net_of_fees(share, AMOUNT);
+    let dust = bridged % 10;
+    assert!(dust > 0);
+    assert_eq!(usdc.balance(&messenger), bridged - dust);
+    assert_eq!(usdc.balance(&f.platform), platform_fee(AMOUNT) + dust);
     assert_eq!(usdc.balance(&client.address), 0);
-    assert!(paid >= net_of_fees(receiver_share, AMOUNT));
 }
 
 #[test]
-fn cross_chain_payout_must_be_one_of_the_distributions() {
+fn cross_chain_payouts_and_distributions_must_match_the_balance() {
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, _usdc, _messenger) = disputed_escrow(&env, true);
 
     let mut distributions = Map::new(&env);
-    distributions.set(f.approver.clone(), AMOUNT);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 6, 0xAB, 200_000));
+    distributions.set(f.approver.clone(), 50_000_000i128);
 
-    let res = client.try_resolve_dispute_cross_chain(
+    let short = client.try_resolve_dispute_cross_chain(
         &f.dispute_resolver,
         &Address::generate(&env),
         &distributions,
-        &cross_chain,
+        &vec![&env, payout(&env, 40_000_000, 6, 0xAB, 10_000)],
     );
     assert_eq!(
-        res,
-        Err(Ok(EscrowError::CrossChainPayoutNotInDistributions))
+        short,
+        Err(Ok(EscrowError::DistributionsMustEqualEscrowBalance))
+    );
+
+    let zero = client.try_resolve_dispute_cross_chain(
+        &f.dispute_resolver,
+        &Address::generate(&env),
+        &Map::new(&env),
+        &vec![
+            &env,
+            payout(&env, AMOUNT, 6, 0xAB, 10_000),
+            payout(&env, 0, 3, 0xCD, 10_000),
+        ],
+    );
+    assert_eq!(
+        zero,
+        Err(Ok(EscrowError::AmountsToBeTransferredShouldBePositive))
     );
 }
 
@@ -748,21 +805,16 @@ fn cross_chain_payouts_are_capped_per_transaction() {
     env.mock_all_auths();
     let (f, client, _usdc, _messenger) = disputed_escrow(&env, true);
 
-    let mut distributions = Map::new(&env);
-    let mut cross_chain = Map::new(&env);
+    let mut cross_chain = vec![&env];
     for i in 0..6u8 {
-        let addr = Address::generate(&env);
-        distributions.set(
-            addr.clone(),
-            AMOUNT / 6 + if i == 0 { AMOUNT % 6 } else { 0 },
-        );
-        cross_chain.set(addr, destination(&env, 6, i + 1, 10_000));
+        let amount = AMOUNT / 6 + if i == 0 { AMOUNT % 6 } else { 0 };
+        cross_chain.push_back(payout(&env, amount, 6, i + 1, 10_000));
     }
 
     let res = client.try_resolve_dispute_cross_chain(
         &f.dispute_resolver,
         &Address::generate(&env),
-        &distributions,
+        &Map::new(&env),
         &cross_chain,
     );
     assert_eq!(res, Err(Ok(EscrowError::TooManyCrossChainPayouts)));
@@ -773,32 +825,28 @@ fn cross_chain_payout_rejects_a_bad_destination() {
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, _usdc, _messenger) = disputed_escrow(&env, true);
-    let mut distributions = Map::new(&env);
-    distributions.set(f.receiver.clone(), AMOUNT);
 
     let cases = [
         (
-            destination(&env, 27, 0xAB, 10_000),
+            payout(&env, AMOUNT, 27, 0xAB, 10_000),
             EscrowError::CrossChainInvalidDestinationDomain,
         ),
         (
-            destination(&env, 6, 0x00, 10_000),
+            payout(&env, AMOUNT, 6, 0x00, 10_000),
             EscrowError::CrossChainInvalidRecipient,
         ),
-        // 10% of what the entry receives after fees is the ceiling.
+        // 10% of what the payout carries after fees is the ceiling.
         (
-            destination(&env, 6, 0xAB, net_of_fees(AMOUNT, AMOUNT) / 10 + 1),
+            payout(&env, AMOUNT, 6, 0xAB, net_of_fees(AMOUNT, AMOUNT) / 10 + 1),
             EscrowError::CrossChainMaxFeeExceedsCap,
         ),
     ];
-    for (dest, expected) in cases {
-        let mut cross_chain = Map::new(&env);
-        cross_chain.set(f.receiver.clone(), dest);
+    for (bad, expected) in cases {
         let res = client.try_resolve_dispute_cross_chain(
             &f.dispute_resolver,
             &Address::generate(&env),
-            &distributions,
-            &cross_chain,
+            &Map::new(&env),
+            &vec![&env, bad],
         );
         assert_eq!(res, Err(Ok(expected)));
     }
@@ -810,16 +858,11 @@ fn cross_chain_payout_rejects_a_token_circle_cannot_burn() {
     env.mock_all_auths();
     let (f, client, _usdc, _messenger) = disputed_escrow(&env, false);
 
-    let mut distributions = Map::new(&env);
-    distributions.set(f.receiver.clone(), AMOUNT);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 6, 0xAB, 10_000));
-
     let res = client.try_resolve_dispute_cross_chain(
         &f.dispute_resolver,
         &Address::generate(&env),
-        &distributions,
-        &cross_chain,
+        &Map::new(&env),
+        &vec![&env, payout(&env, AMOUNT, 6, 0xAB, 10_000)],
     );
     assert_eq!(res, Err(Ok(EscrowError::CrossChainUnsupportedBurnToken)));
 }
@@ -830,16 +873,11 @@ fn only_a_dispute_resolver_can_pay_cross_chain() {
     env.mock_all_auths();
     let (f, client, _usdc, _messenger) = disputed_escrow(&env, true);
 
-    let mut distributions = Map::new(&env);
-    distributions.set(f.receiver.clone(), AMOUNT);
-    let mut cross_chain = Map::new(&env);
-    cross_chain.set(f.receiver.clone(), destination(&env, 6, 0xAB, 10_000));
-
     let res = client.try_resolve_dispute_cross_chain(
         &f.approver,
         &Address::generate(&env),
-        &distributions,
-        &cross_chain,
+        &Map::new(&env),
+        &vec![&env, payout(&env, AMOUNT, 6, 0xAB, 10_000)],
     );
     assert_eq!(
         res,

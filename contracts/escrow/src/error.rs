@@ -52,12 +52,11 @@ pub enum EscrowError {
     Reentrancy = 47,
     SignerMustBeApproverAndReleaseSigner = 48,
     // Cross-chain payouts chosen by the dispute resolver at signing time.
-    CrossChainPayoutNotInDistributions = 49,
-    TooManyCrossChainPayouts = 50,
-    CrossChainInvalidDestinationDomain = 51,
-    CrossChainInvalidRecipient = 52,
-    CrossChainMaxFeeExceedsCap = 53,
-    CrossChainUnsupportedBurnToken = 54,
+    TooManyCrossChainPayouts = 49,
+    CrossChainInvalidDestinationDomain = 50,
+    CrossChainInvalidRecipient = 51,
+    CrossChainMaxFeeExceedsCap = 52,
+    CrossChainUnsupportedBurnToken = 53,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
