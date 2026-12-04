@@ -92,10 +92,7 @@ pub struct CrossChainDestination {
     pub max_fee: i128,
 }
 
-/// A dispute or withdraw payout the dispute resolver sends to another chain
-/// through CCTP. Only an argument: it is never stored, and it needs no
-/// Stellar address — what CCTP can't carry (the 7th decimal) goes to the
-/// platform.
+/// A dispute or withdraw payout to another chain through CCTP. Never stored.
 #[contracttype]
 #[derive(Clone, PartialEq, Eq)]
 pub struct CrossChainPayout {
