@@ -550,10 +550,6 @@ fn update_clears_destinations_when_trustline_changes() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// Cross-chain payouts chosen by the dispute resolver at signing time
-// ---------------------------------------------------------------------------
-
 const AMOUNT_EACH: i128 = 50_000_000;
 const PLATFORM_FEE: u32 = 500;
 
@@ -566,7 +562,6 @@ fn payout(e: &Env, amount: i128, domain: u32, byte: u8, max_fee: i128) -> CrossC
     }
 }
 
-/// What an entry of `amount` receives after the Trustless Work and platform fees.
 fn net_of_fees(amount: i128, total: i128) -> i128 {
     let fees = total * 30 / 10_000 + total * PLATFORM_FEE as i128 / 10_000;
     amount * (total - fees) / total
@@ -588,7 +583,7 @@ fn has_event<E: Event>(env: &Env, expected: &E) -> bool {
     })
 }
 
-/// A funded escrow with both milestones in dispute, ready for the resolver.
+/// A funded escrow with both milestones in dispute.
 fn disputed_escrow<'a>(
     env: &'a Env,
     support_usdc: bool,
@@ -667,7 +662,6 @@ fn resolve_dispute_cross_chain_pays_without_a_stellar_address() {
 
 #[test]
 fn resolve_dispute_cross_chain_can_pay_everything_on_other_chains() {
-    // No Stellar entry at all: two payouts to two different chains.
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
@@ -714,8 +708,6 @@ fn resolve_dispute_cross_chain_can_pay_everything_on_other_chains() {
 
 #[test]
 fn resolve_dispute_ignores_the_registered_milestone_destination() {
-    // A milestone's registered destination plays no part in a dispute: only
-    // the payouts the resolver passes cross chains.
     let env = Env::default();
     env.mock_all_auths();
     let (f, client, usdc, messenger) = disputed_escrow(&env, true);
@@ -749,7 +741,6 @@ fn withdraw_remaining_cross_chain_pays_without_a_stellar_address() {
     client.resolve_dispute(&f.dispute_resolver, &vec![&env, 0u32, 1u32], &distributions);
     let platform_before = usdc.balance(&f.platform);
 
-    // Funds that arrive after every milestone is settled.
     let late = 10_000_000i128;
     token::StellarAssetClient::new(&env, &usdc.address).mint(&client.address, &late);
 

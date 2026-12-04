@@ -97,8 +97,6 @@ pub struct DisputeResolved {
     pub distributions: Vec<DistributionEntry>,
 }
 
-/// One per dispute or withdraw payout sent through CCTP. `amount` is what
-/// the payout carried after fees, 7th decimal included.
 #[contractevent(topics = ["tw_cctp_payout"])]
 #[derive(Clone)]
 pub struct CrossChainPayoutSent {
