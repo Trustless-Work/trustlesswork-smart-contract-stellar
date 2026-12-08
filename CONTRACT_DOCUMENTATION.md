@@ -1,7 +1,7 @@
 # Trustless Work — Multi-Release Escrow Contract Documentation
 
-> **Branch:** `multi-release-develop-v2`  
-> **SDK:** Soroban SDK `26.0.0` / Stellar Soroban (Rust, `#![no_std]`)  
+> **Branch:** `multi-release-main-v2-cctp`  
+> **SDK:** Soroban SDK `30.0.0` / Stellar Soroban (Rust, `#![no_std]`)  
 > **Build target:** `wasm32v1-none --release`  
 > **Contract name:** `EscrowContract`
 
@@ -43,6 +43,16 @@
 12. [Lifecycle Flow](#12-lifecycle-flow)
 13. [Security Properties](#13-security-properties)
 14. [Differences vs Single-Release](#14-differences-vs-single-release)
+15. [Cross-Chain Payouts (CCTP)](#15-cross-chain-payouts-cctp)
+   - 15.1 [Constants](#151-constants)
+   - 15.2 [Data types](#152-data-types)
+   - 15.3 [Registering a destination](#153-registering-a-destination)
+   - 15.4 [Release routing](#154-release-routing)
+   - 15.5 [Dispute and withdraw payouts](#155-dispute-and-withdraw-payouts)
+   - 15.6 [When a destination is cleared](#156-when-a-destination-is-cleared)
+   - 15.7 [Errors](#157-errors)
+   - 15.8 [Events](#158-events)
+   - 15.9 [Security properties](#159-security-properties)
 
 ---
 
@@ -59,17 +69,19 @@ The contract is designed as a **factory + instance** pattern: a parent (factory)
 
 **Key capability:** Multiple milestones can be funded under one escrow, and each can be approved, disputed, and released independently.
 
+**Cross-chain payouts (CCTP):** on these `*-v2-cctp` branches the contract can also pay USDC on another chain through Circle's CCTP. The receiver can register a destination for its release payout, and the dispute resolver can send dispute or withdraw entries cross-chain. See [Section 15](#15-cross-chain-payouts-cctp).
+
 ---
 
 ## 2. Architecture & File Structure
 
 ```
 contracts/escrow/
-├── Cargo.toml                       # Package: soroban-sdk 26.0.0
+├── Cargo.toml                       # Package: soroban-sdk 30.0.0
 └── src/
     ├── lib.rs                       # Module tree root, no_std
     ├── contract.rs                  # EscrowContract — all public entry points
-    ├── error.rs                     # EscrowError, ReleaseError, MilestoneError enums
+    ├── error.rs                     # EscrowError, ReleaseError, CctpError, MilestoneError enums
     ├── storage/
     │   └── types.rs                 # All #[contracttype] structs and DataKey enum
     ├── core/
@@ -83,6 +95,11 @@ contracts/escrow/
     ├── events/
     │   └── handler.rs               # All #[contractevent] structs
     └── modules/
+        ├── cctp/
+        │   ├── client.rs            # TokenMessengerMinterClient — Circle's CCTP contract interface
+        │   ├── constants.rs         # TokenMessengerMinter address, domains, forwarding hook
+        │   ├── decimal.rs           # 7 → 6 decimal truncation and remainder
+        │   └── release.rs           # Destination validation and the burn with forwarding
         ├── fee/
         │   ├── calculator.rs        # FeeCalculator — basis-point fee math
         │   └── distribution.rs      # calculate_and_distribute_fees
@@ -236,6 +253,7 @@ pub enum DataKey {
     FundedAmount,     // Running total of tokens transferred in (i128)
     Reentrancy,       // Reentrancy guard flag (bool)
     ApprovedWasmHash, // Approved WASM hash for child deployment
+    CrossChainDestination(u32), // A milestone's CCTP payout destination (Section 15)
 }
 ```
 
@@ -336,7 +354,7 @@ Releases funds for specific milestones. Each milestone in `milestone_indices` mu
 - Each milestone must: be approved (`approval_count >= target`), not be disputed, not already released, not already dispute-resolved
 - No duplicate indices allowed
 - Marks milestones as `released = true` **before** transferring tokens (effects-before-interactions pattern)
-- For each milestone: transfers `trustless_work_fee` → the hardcoded Trustless Work address (`GBWWSOATPLIC72ZBOIM7WJCT7VCAHNWW4QUBZ2H4FORMCCIUM5ZVKSZN`), `platform_fee` → `platform`, `net_amount` → `milestone.receiver`
+- For each milestone: transfers `trustless_work_fee` → the hardcoded Trustless Work address (`GBWWSOATPLIC72ZBOIM7WJCT7VCAHNWW4QUBZ2H4FORMCCIUM5ZVKSZN`), `platform_fee` → `platform`, `net_amount` → `milestone.receiver`; a milestone whose receiver registered a destination is burned through CCTP instead ([15.4](#154-release-routing))
 - Emits `ReleaseEsc` event with full `payouts: Vec<MilestonePayout>`
 
 ### 5.6 `update_escrow`
@@ -354,6 +372,7 @@ Allows the `admin` to update escrow metadata and role assignments (but not miles
 - If contract has funds (balance > 0): cannot change `engagement_id`, `title`, `description`, `roles`, `platform_fee`, `trustline`, or `receiver_memo`
 - Cannot be called if any milestone is currently disputed
 - Preserves existing milestones (new `escrow_properties.milestones` field is ignored)
+- Clears every milestone's CCTP destination when `trustline` changes ([15.6](#156-when-a-destination-is-cleared))
 - Emits `EscrowUpdated` event
 
 ### 5.7 `manage_milestones`
@@ -375,6 +394,7 @@ Adds new milestones or updates descriptions/amounts of existing milestones.
 - New milestones: `receiver` cannot be the `admin` (`AdminAddressOverlapsWithOtherRole`) or any `dispute_resolver` (`DisputeResolverOverlapsWithOtherRole`)
 - String limits enforced on inputs: new-milestone `description`/`evidence` ≤ 500 chars, `status` ≤ 50 chars, and `new_description` ≤ 500 chars (`StringTooLong`)
 - Total milestone count cannot exceed 50
+- Changing a milestone's `amount` clears that milestone's CCTP destination ([15.6](#156-when-a-destination-is-cleared))
 - Cannot be called if any milestone is disputed, already released, or dispute-resolved
 - Emits `MilestonesManaged` event with counts plus the added/updated milestone details
 
@@ -425,6 +445,7 @@ Atomic combination: approve + release in one transaction. Convenience function f
 - `signer` must be in BOTH `approvers` AND `release_signers` (`SignerMustBeApproverAndReleaseSigner`)
 - Internally calls `approve_milestones_inner` then `release_funds_inner` (skips double `require_auth`)
 - Emits both `MilestonesApproved` and `ReleaseEsc` events
+- Pays the receiver's share like `release_funds`, CCTP included ([15.4](#154-release-routing))
 
 ### 5.11 `dispute_milestones`
 ```rust
@@ -465,6 +486,7 @@ Resolves a dispute for specific milestones by distributing funds proportionally.
 - Fees are calculated on the total and distributed proportionally among recipients (see [Section 7](#7-fee-system))
 - Rounding remainder assigned to last recipient
 - Emits `DisputeResolved` event
+- `resolve_dispute_cross_chain` is the same call with cross-chain payouts ([15.5](#155-dispute-and-withdraw-payouts)); `resolve_dispute` runs it with none
 
 ### 5.13 `withdraw_remaining_funds`
 ```rust
@@ -481,6 +503,7 @@ Used when **all milestones** have been processed (released or dispute-resolved) 
 - Requires at least one milestone to have been disputed/resolved, **or** every milestone to be released — a fully-released escrow lets the resolver sweep surplus funds without any dispute
 - `distributions` sum must **exactly equal** the contract token balance (`DistributionsMustEqualEscrowBalance`)
 - Emits `FundsWithdrawn` event
+- `withdraw_remaining_cross_chain` is the same call with cross-chain payouts ([15.5](#155-dispute-and-withdraw-payouts)); `withdraw_remaining_funds` runs it with none
 
 ### 5.14 `get_escrow`
 ```rust
@@ -520,6 +543,7 @@ Extends the TTL of the contract's storage to prevent entries from expiring on-ch
 - Uses minimum threshold of 17,280 ledgers (~1 day)
 - Extends `DataKey::Escrow` (persistent)
 - Extends `DataKey::FundedAmount` (persistent) **when the key exists** — it is otherwise only extended by `fund_escrow`, so it could archive before `Escrow` and block the admin paths that read it (`update_escrow`, `manage_milestones`) until restored
+- Extends each milestone's `DataKey::CrossChainDestination(index)` (persistent) that exists
 - Extends instance storage
 - Emits `TtlExtended` event
 
@@ -658,6 +682,7 @@ All events are emitted via the `#[contractevent]` macro with Soroban's structure
 | `FundsWithdrawn` | `tw_withdraw`, `engagement_id` | `dispute_resolver`, `platform_fee`, `trustless_work_fee`, `distributions` |
 | `MilestonesManaged` | `tw_ms_manage`, `engagement_id` | `admin`, `added_count`, `updated_count`, `added: Vec<MilestoneAddedEntry>`, `updated: Vec<MilestoneUpdatedEntry>` |
 | `TtlExtended` | `tw_ttl_extend`, `engagement_id` | `admin`, `ledgers_to_extend` |
+| `CrossChainPayoutSent` | `tw_cctp_payout`, `engagement_id` | `amount`, `destination_domain`, `mint_recipient` (one per cross-chain dispute or withdraw payout, [15.8](#158-events)) |
 
 ### 9.1 Audit-trail payloads
 
@@ -754,9 +779,17 @@ over-long string returns `StringTooLong` instead of trapping in the hasher.
 | 49 | `StringTooLong` | |
 | 50 | `SignerMustBeApproverAndReleaseSigner` | For `approve_and_release_milestones` |
 | 51 | `Reentrancy` | Reentrancy guard active in `resolve_dispute` / `withdraw_remaining_funds` |
+| 52 | `TooManyCrossChainPayouts` | More than 5 cross-chain payouts in one dispute or withdraw call |
+| 53 | `CrossChainInvalidDestinationDomain` | A cross-chain payout's domain is not a supported CCTP destination |
+| 54 | `CrossChainInvalidRecipient` | A cross-chain payout's `mint_recipient` is all zeros |
+| 55 | `CrossChainMaxFeeExceedsCap` | A cross-chain payout's `max_fee` is negative or above 10% of its net amount |
+| 56 | `CrossChainUnsupportedBurnToken` | Circle cannot burn the escrow token, so no payout can cross |
 
 ### `ReleaseError` (codes 1–14)
 Parallel error type used by `release_funds` / `release_funds_inner` specifically. Mapped to `EscrowError` via `From<ReleaseError>`. Code 14 is `BatchTooLarge`: the `milestone_indices` batch exceeds the milestone count (maps to `TooManyMilestones`).
+
+### `CctpError` (codes 1–7)
+Returned by `set_cross_chain_destination`, `clear_cross_chain_destination` and `get_cross_chain_destination`. See [15.7](#157-errors).
 
 ### `MilestoneError` (codes 1–15)
 Used by milestone operations. Mapped to `EscrowError` via `From<MilestoneError>`.
@@ -772,6 +805,7 @@ Used by milestone operations. Mapped to `EscrowError` via `From<MilestoneError>`
 | `DataKey::Escrow` | `Escrow` | 1 year, extended on every write | Main escrow state |
 | `DataKey::FundedAmount` | `i128` | 1 year, extended on each fund and by `extend_contract_ttl` | Running total of deposited tokens. Never decremented — stays `> 0` after release. |
 | `DataKey::Reentrancy` | `bool` | n/a (transient) | Persistent storage used transiently: set on entry to `withdraw_remaining_funds` / `resolve_dispute` and removed before returning, so TTL never applies. Re-entry fails with `FlagsMustBeFalse`. |
+| `DataKey::CrossChainDestination(u32)` | `CrossChainDestination` | 1 year, extended on set and by `extend_contract_ttl` | One per milestone index with a registered CCTP destination. Removed by `clear_cross_chain_destination` and by the changes in [15.6](#156-when-a-destination-is-cleared). |
 
 All data keys above use **persistent** storage (survives ledger closings, subject to TTL expiry). No contract data is kept in instance storage, but `extend_contract_ttl` also extends the **instance** TTL to keep the contract instance and its code alive.
 
@@ -870,3 +904,204 @@ APPROVALS (approve_milestones)
 | `Roles.receiver` field | Not present | Present |
 | Admin overlap check includes receiver | Yes (against every `milestone.receiver`) | Yes (`admin != receiver`) |
 | Dispute resolver overlap check includes receiver | Yes (against every `milestone.receiver`) | Yes (`resolver != receiver`) |
+
+---
+
+## 15. Cross-Chain Payouts (CCTP)
+
+The contract can pay USDC on another chain through Circle's Cross-Chain Transfer Protocol (CCTP v2) with Circle's
+Forwarding Service. The escrow burns USDC on Stellar through Circle's `TokenMessengerMinter`, and Circle mints it on
+the destination chain without any signature or gas on that chain. The escrow itself, its roles, approvals, milestones
+and disputes stay on Stellar, and the Trustless Work and platform fees are always paid on Stellar.
+
+Two independent paths use it:
+
+- **Release:** the receiver registers a destination ([15.3](#153-registering-a-destination)), and releases send the
+  receiver's net share there ([15.4](#154-release-routing)).
+- **Dispute and withdraw:** the dispute resolver passes cross-chain payouts in the call itself
+  ([15.5](#155-dispute-and-withdraw-payouts)). The registered destination plays no part there.
+
+### 15.1 Constants
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `CCTP_TOKEN_MESSENGER_STRKEY` (`modules/cctp/constants.rs`) | `CAE2G5Z77UP7GYPYGFOWFGW7C7J6I4YP2AFGSADRKQY62SYUFLPNFTXL` | Circle's `TokenMessengerMinter` on Stellar mainnet |
+| `VALID_CCTP_DESTINATION_DOMAINS` | `0, 1, 2, 3, 5, 6, 7` | Ethereum, Avalanche, OP Mainnet, Arbitrum, Solana, Base, Polygon PoS |
+| `STELLAR_CCTP_DOMAIN` | `27` | Stellar's own domain, always rejected as a destination |
+| `CCTP_MIN_FINALITY_THRESHOLD_STANDARD` | `2000` | Standard Transfer |
+| `cctp_forward_hook_data` | `cctp-forward` zero-padded to 24 bytes, version `0`, payload length `0` (32 bytes) | Opts the burn into the Forwarding Service |
+| `MAX_FEE_CAP_DIVISOR` (`modules/cctp/release.rs`) | `10` | `max_fee` can't exceed 10% of the amount it is checked against |
+| `MAX_CROSS_CHAIN_PAYOUTS` (`modules/fee/distribution.rs`) | `5` | Cross-chain payouts per dispute or withdraw call; each one adds an approve and a burn to the transaction |
+
+### 15.2 Data types
+
+```rust
+pub struct CrossChainDestination {
+    pub destination_domain: u32,
+    pub mint_recipient: BytesN<32>,
+    pub max_fee: i128,
+}
+
+pub struct CrossChainPayout {
+    pub amount: i128,
+    pub destination_domain: u32,
+    pub mint_recipient: BytesN<32>,
+    pub max_fee: i128,
+}
+```
+
+- `CrossChainDestination` is stored (DataKey::CrossChainDestination(milestone_index)) and only that milestone's `receiver` can set it.
+- `CrossChainPayout` is an argument of the cross-chain dispute and withdraw calls and is never stored. `amount` is
+  gross, like a `distributions` value: fees come out of it.
+- `mint_recipient` is the 32-byte CCTP recipient: an EVM address left-padded with zeros, or a Solana USDC token
+  account. The contract only checks that it is not all zeros.
+- `max_fee` is the Forwarding Service fee ceiling, in the escrow token's units (7 decimals). The API sizes it from a
+  live Circle quote; the contract only bounds it (`MAX_FEE_CAP_DIVISOR`).
+
+### 15.3 Registering a destination
+
+```rust
+pub fn set_cross_chain_destination(
+    e: &Env,
+    receiver: Address,
+    milestone_index: u32,
+    destination_domain: u32,
+    mint_recipient: BytesN<32>,
+    max_fee: i128,
+) -> Result<(), CctpError>
+
+pub fn clear_cross_chain_destination(
+    e: &Env,
+    receiver: Address,
+    milestone_index: u32,
+) -> Result<(), CctpError>
+
+pub fn get_cross_chain_destination(
+    e: &Env,
+    milestone_index: u32,
+) -> Result<CrossChainDestination, CctpError>
+```
+
+- Only that milestone's `receiver` can set or clear it, with its signature (`OnlyReceiverCanSetDestination` otherwise; `MilestoneNotFound` for an index that does not exist).
+- `set_cross_chain_destination` checks, in order:
+  - `destination_domain` is in `VALID_CCTP_DESTINATION_DOMAINS` (`InvalidDestinationDomain`);
+  - `mint_recipient` is not all zeros (`InvalidRecipient`);
+  - `0 <= max_fee <= amount / 10`, where `amount` is the milestone's `amount` (`MaxFeeExceedsCap`);
+  - Circle can burn the escrow token: `get_max_burn_amount_per_message(token)` returns a positive limit
+    (`UnsupportedBurnToken`). On 2026-11-20 USDC qualified and EURC did not.
+- Setting again replaces the previous destination. There is no state check: set and clear work at any time, and the
+  destination only matters at the next release.
+- `get_cross_chain_destination` returns the stored destination or `DestinationNotSet`.
+- None of the three emits an event.
+
+### 15.4 Release routing
+
+In `release_funds` and `approve_and_release_milestones`, for each milestone released, the Trustless Work fee and the platform fee are paid on Stellar first. Then, if
+that milestone's `DataKey::CrossChainDestination(index)` exists, the receiver's net amount goes through `release_receiver_amount_via_cctp_forwarding`
+instead of a Stellar transfer:
+
+1. `burn_amount` is the net amount truncated to 6 decimals (USDC has 7 on Stellar and 6 in CCTP). The 7th-decimal
+   remainder is transferred to the receiver on Stellar, so nothing stays in the contract.
+2. The burn's `max_fee` is Circle's protocol fee, read live with `get_min_fee_amount(token, burn_amount)`, plus the
+   stored `max_fee`.
+3. The contract approves the `TokenMessengerMinter` for `burn_amount` (expires after 100,000 ledgers).
+4. It calls `deposit_for_burn_with_hook` with `destination_caller` all zeros (a non-zero value disables forwarding),
+   `min_finality_threshold = 2000` and the forwarding hook.
+5. Circle attests the burn and its Forwarding Service mints on the destination chain. Circle's fee comes out of the
+   minted USDC.
+
+Without a destination the net amount is a normal Stellar transfer, as without CCTP. `ReleaseEsc` is unchanged; a
+burn shows up as a token transfer from the escrow to the `TokenMessengerMinter`.
+
+### 15.5 Dispute and withdraw payouts
+
+```rust
+pub fn resolve_dispute_cross_chain(
+    e: Env,
+    dispute_resolver: Address,
+    milestone_indices: Vec<u32>,
+    distributions: Map<Address, i128>,
+    cross_chain: Vec<CrossChainPayout>,
+) -> Result<(), EscrowError>
+
+pub fn withdraw_remaining_cross_chain(
+    e: Env,
+    dispute_resolver: Address,
+    distributions: Map<Address, i128>,
+    cross_chain: Vec<CrossChainPayout>,
+) -> Result<(), EscrowError>
+```
+
+`resolve_dispute` and `withdraw_remaining_funds` call these with an empty `cross_chain`, so their behavior is
+unchanged. With payouts in `cross_chain`:
+
+- The dispute resolver chooses, per entry and at signing time, between a Stellar address in `distributions` and a
+  `CrossChainPayout`. A cross-chain payout needs no Stellar address or trustline, and nothing about it is stored.
+- Every amount in both lists must be positive (`AmountsToBeTransferredShouldBePositive`). `distributions` keeps its
+  50-entry limit, and `cross_chain` can't have more than 5 (`TooManyCrossChainPayouts`).
+- The sum of both lists follows the usual rules (`DistributionsMustEqualEscrowBalance`): in `resolve_dispute_cross_chain` it must equal the combined amount of the named milestones, and in `withdraw_remaining_cross_chain` the contract balance.
+- Fees are computed on the total of both lists and paid on Stellar. Each entry receives
+  `amount × (total − fees) / total`. The rounding remainder goes to the last Stellar entry, or to the last
+  cross-chain payout when there is none.
+- Each payout is checked on its net amount before any transfer: burnable token (`CrossChainUnsupportedBurnToken`),
+  domain (`CrossChainInvalidDestinationDomain`), recipient (`CrossChainInvalidRecipient`) and
+  `0 <= max_fee <= net / 10` (`CrossChainMaxFeeExceedsCap`).
+- Transfers run in this order: Trustless Work fee to the hardcoded Trustless Work address (`GBWWSOATPLIC72ZBOIM7WJCT7VCAHNWW4QUBZ2H4FORMCCIUM5ZVKSZN`), platform fee, Stellar entries, then each
+  cross-chain payout is burned as in [15.4](#154-release-routing), steps 1–5. Here the 7th-decimal remainder goes
+  to `roles.platform`, not to a receiver.
+- Each cross-chain payout emits `CrossChainPayoutSent`. `DisputeResolved` and `FundsWithdrawn` list only the
+  Stellar entries in `distributions`; their fee fields cover both lists.
+
+### 15.6 When a destination is cleared
+
+A registered destination belongs to the receiver that set it, its `max_fee` was checked against the amount at that
+time, and its token was checked as burnable. So:
+
+- `update_escrow` removes every milestone's destination when `trustline` changes.
+- `manage_milestones` removes a milestone's destination when its `amount` changes.
+- `clear_cross_chain_destination` removes one at that milestone receiver's request.
+- A release does **not** remove it.
+
+`extend_contract_ttl` extends the destination's TTL along with the other keys.
+
+### 15.7 Errors
+
+`CctpError`, returned by the three destination functions:
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1 | `InvalidDestinationDomain` | Domain not in `VALID_CCTP_DESTINATION_DOMAINS` |
+| 2 | `InvalidRecipient` | `mint_recipient` is all zeros |
+| 3 | `OnlyReceiverCanSetDestination` | Caller is not that milestone's `receiver` |
+| 4 | `DestinationNotSet` | No destination registered |
+| 5 | `MilestoneNotFound` | `milestone_index` does not exist (or the escrow is not initialized) |
+| 6 | `MaxFeeExceedsCap` | `max_fee` is negative or above 10% of the milestone's `amount` |
+| 7 | `UnsupportedBurnToken` | Circle cannot burn the escrow token |
+
+These codes overlap with `EscrowError` numbers; the function that returned them tells which enum applies. The
+cross-chain dispute and withdraw calls return `EscrowError` instead: `From<CctpError>` maps the checks to codes
+52–56 ([Section 10](#10-error-codes)). An error raised inside Circle's `TokenMessengerMinter`
+surfaces as Circle's own contract error, not as an `EscrowError`.
+
+### 15.8 Events
+
+| Event Struct | Topic | Fields |
+|---|---|---|
+| `CrossChainPayoutSent` | `tw_cctp_payout`, `engagement_id` | `amount: i128`, `destination_domain: u32`, `mint_recipient: BytesN<32>` |
+
+Emitted once per cross-chain payout of `resolve_dispute_cross_chain` or `withdraw_remaining_cross_chain`. `amount`
+is the payout's net amount with 7 decimals, before the 6-decimal truncation. Releases through a registered
+destination emit no CCTP-specific event, and setting or clearing a destination emits none.
+
+### 15.9 Security properties
+
+1. **The receiver decides where its release payout goes.** Only the receiver can set or clear the destination; a
+   release signer only decides when to release.
+2. **The dispute resolver decides cross-chain dispute and withdraw payouts** at signing time, entry by entry.
+3. **A wrong `mint_recipient` can't be recovered.** The funds leave Stellar in the burn, and no escrow role can
+   reach them on the destination chain.
+4. **`max_fee` is bounded on-chain** at 10%, as defense in depth against a bogus value from the API or a direct call.
+5. **No intermediary.** The contract calls Circle's `TokenMessengerMinter` itself; there is no Trustless Work wallet
+   or relayer in between.
+6. **The Stellar side is atomic; the mint is not.** Fees, Stellar transfers and burns succeed or fail together.
+   Circle attests and mints later and asynchronously, and the contract does not observe a failed forward.
